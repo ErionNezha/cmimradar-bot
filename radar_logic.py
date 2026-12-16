@@ -566,19 +566,40 @@ def search_ranked(groups, query, aliases=None, limit=5):
         if not _smartphone_ok(g, core, query):
             continue
         c = _lead_offer(g, want_in_stock)
-        if not c:
-            continue
-        ranked.append((-_relevance(g, core), c["price"], g, c))
-    ranked.sort(key=lambda x: (x[0], x[1]))
-    return [(g, c) for _neg, _price, g, c in ranked[:limit]]
+        if c:
+            ranked.append((-_relevance(g, core), 0, c["price"], g, c))
+        elif not want_in_stock:
+            # PREORDER ALIGNMENT 2026-12-16: grupi pa lead (preorder /
+            # vetëm oferta të flamuruara) mbetet i gjetshëm në kërkim,
+            # por KURRË si lead — renditet pas grupeve me lead të njëjtës
+            # relevancë dhe përgjigja e etiketon (format_product).
+            # "në stok" e përjashton krejt: paraporosia s'është stok.
+            fo, _flag = flagged_cheapest(g)
+            if fo:
+                ranked.append((-_relevance(g, core), 1, fo["price"], g, fo))
+    ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [(g, c) for _neg, _fl, _price, g, c in ranked[:limit]]
 
 
 # ---------------------------------------------------------------- offers: used / vitrine / suspicious / cheapest
+# PREORDER ALIGNMENT 2026-12-16 (paketa "Bëji 10 11 12 2", pika 2): oferta e
+# flamuruar nuk është KURRË lead/best në përgjigjet e botit — njësoj si
+# sajti (build.py comparable_offers + canonical_best). Flamujt: preorder
+# (grup), used, vitrinë, suspicious, is_unverified_variant, is_usa,
+# is_no_box, price_from, storage_unconfirmed. Fusha e të dhënave OSE
+# titulli (të dhëna të vjetra pa fushë) — build.py i shkruan flamujt në
+# products.json (is_used/is_vitrine/suspicious nga slug-u i URL-së, outlet,
+# tavanet/dyshemetë e kategorisë), ndaj fusha është burimi kryesor.
 def is_used(offer, gtitle=""):
-    """Check the RAW titles: norm() strips the hyphen in the "U-" prefix."""
+    """Data flag OR raw titles: norm() strips the hyphen in "U-".
+    AUDIT 2026-12-07 A22 (sajti): "(Used)" në fund s'kapet nga " USED" —
+    fjalë e plotë USED kudo (kufi fjale, jo substring)."""
+    if (offer or {}).get("is_used"):
+        return True
     for raw in ((offer or {}).get("title", ""), gtitle):
         u = (raw or "").strip().upper()
-        if (u.startswith("U-") or " USED" in u or "I PËRDORUR" in u
+        if (u.startswith("U-") or re.search(r"\bUSED\b", u)
+                or "I PËRDORUR" in u
                 or "I PERDORUR" in u or "REFURBISHED" in u
                 or "I RINOVUAR" in u or "SECOND HAND" in u
                 or "OPEN BOX" in u or "ISH EKSPOZITE" in u):
@@ -587,10 +608,118 @@ def is_used(offer, gtitle=""):
 
 
 def is_vitrine(offer, gtitle=""):
+    if (offer or {}).get("is_vitrine"):
+        return True
     for raw in ((offer or {}).get("title", ""), gtitle):
         if "VITRIN" in (raw or "").upper():
             return True
     return False
+
+
+# --- PRE-ORDER (pasqyrë e build.py F-A9, 2026-11-20) ---
+# Modelet që dyqanet i listojnë para daljes zyrtare: grupi tag-ohet
+# "preorder": true në products.json dhe sajti nuk i jep best/verdict/deal
+# (AUDIT 2026-12-07 A21/A22). Boti s'e njihte fare flamurin: "s26 ultra"
+# përgjigjej "Më i liri 74.129 L" mbi çmim paraporosie. Pattern-et e
+# titullit janë fallback për të dhëna pa fushë; aksesorët që e përmendin
+# modelin dhe grupet e përdorura nuk janë pre-order.
+_PREORDER_PATTERNS = [
+    re.compile(r"iphone 18\s*pro\b"),          # 18 Pro + 18 Pro Max
+    re.compile(r"s26\s*ultra\b"),              # S26 Ultra (jo S26/S26+)
+    re.compile(r"z\s*fold\s*8?\s*ultra\b"),    # Z Fold 8 Ultra / Fold8 Ultra
+    re.compile(r"zfold\s*8?\s*ultra\b"),       # ZFOLD 8 ULTRA
+]
+_PREORDER_ACCESSORY_TOKENS = {
+    "kase", "case", "cover", "xham", "mbeshtjelles", "mbrojt", "folie",
+    "kapak", "rrip", "dock", "stend", "mask", "kellef", "futroll",
+    "mbules", "karikues", "kabel", "adapter", "lens", "thjerrez",
+    "skin",
+}
+
+
+def is_preorder_title(title):
+    """Pasqyrë e build.py is_preorder_title() mbi norm() (ë→e, ç→c)."""
+    n = norm(title)
+    toks = set(n.split())
+    if toks & _PREORDER_ACCESSORY_TOKENS:
+        return False
+    if is_used({"title": title}):
+        return False
+    return any(p.search(n) for p in _PREORDER_PATTERNS)
+
+
+def is_preorder_group(group):
+    """Grup paraporosie: flamuri i të dhënave OSE titulli (fallback)."""
+    g = group or {}
+    return bool(g.get("preorder")) or is_preorder_title(g.get("title", ""))
+
+
+def is_used_group(group):
+    """Grup i përdorur: condition == "used" (build.py) OSE titulli."""
+    g = group or {}
+    return g.get("condition") == "used" or is_used({}, g.get("title", ""))
+
+
+# Etiketat shqip të flamujve — për përgjigjen e ndershme kur asnjë ofertë
+# nuk mund të jetë lead (format_product / Pyet Radarin).
+FLAG_LABELS_SQ = {
+    "preorder": "paraporosi (produkti s'ka dalë ende)",
+    "used": "i përdorur",
+    "vitrine": "vitrinë",
+    "suspicious": "çmim i dyshimtë",
+    "unverified_variant": "variant i paverifikuar",
+    "usa": "version amerikan (USA)",
+    "no_box": "pa kuti (no box)",
+    "price_from": "çmim «nga»",
+    "storage_unconfirmed": "hapësirë e pakonfirmuar",
+}
+
+
+def offer_flag(offer, group=None, median=None):
+    """Emri i flamurit që e ndalon ofertën të jetë lead/best, ose None.
+    Një burim i vetëm për comparable_offers, scanner_cheapest dhe
+    etiketimin në përgjigje — rregulli i sajtit (build.py)."""
+    o = offer or {}
+    g = group or {}
+    gtitle = g.get("title", "")
+    if is_preorder_group(g):
+        return "preorder"
+    if is_used(o, gtitle) or is_used_group(g):
+        return "used"
+    if is_vitrine(o, gtitle):
+        return "vitrine"
+    if o.get("suspicious") or (median and is_suspicious(o, median)):
+        return "suspicious"
+    if o.get("is_unverified_variant"):
+        return "unverified_variant"
+    if is_usa(o, gtitle):
+        return "usa"
+    if is_no_box(o, gtitle):
+        return "no_box"
+    if o.get("price_from"):
+        return "price_from"
+    if o.get("storage_unconfirmed"):
+        return "storage_unconfirmed"
+    return None
+
+
+def flagged_cheapest(group):
+    """Oferta më e lirë E FLAMURUAR (për shfaqje të etiketuar, kurrë si
+    "më i liri"): (offer, flag) ose (None, None). in_stock False mbetet
+    jashtë edhe këtu — çmimi i listuar duhet të jetë real i listuar."""
+    g = group or {}
+    med = group_median(g)
+    cands = []
+    for o in g.get("offers", []):
+        if not o.get("price") or o.get("in_stock") is False:
+            continue
+        flag = offer_flag(o, g, med)
+        if flag:
+            cands.append((o["price"], o, flag))
+    if not cands:
+        return None, None
+    cands.sort(key=lambda x: x[0])
+    return cands[0][1], cands[0][2]
 
 
 def is_no_box(offer, gtitle=""):
@@ -639,49 +768,27 @@ def is_suspicious(offer, median):
 
 
 def comparable_offers(group):
-    """Offers excluding suspicious, vitrinë and used."""
-    med = group_median(group)
-    out = []
-    gtitle = (group or {}).get("title", "")
-    for o in (group or {}).get("offers", []):
-        if not o.get("price"):
-            continue
-        if is_used(o, gtitle) or is_vitrine(o, gtitle):
-            continue
-        if is_suspicious(o, med):
-            continue
-        # FINAL FIX PASS §6 (2026-11-22): "çmim nga" (price_from) nuk është
-        # kurrë "më i liri" — si te faqja (FINAL POLISH: 221 oferta
-        # price_from të përjashtuara nga best/drops/verdicts). Pa këtë,
-        # "iphone 17 më i liri në stok" kryesohej nga një ofertë "nga"
-        # (73.500 L) në vend të çmimit real në stok (74.900 L, Tigo).
-        if o.get("price_from"):
-            continue
-        # FINAL FIX PASS §6 (2026-11-22): ofertat e flamuruara
-        # is_unverified_variant (p.sh. të gjitha iPhone-t e Celular-it)
-        # nuk janë kurrë "më i liri" — si te faqja (build.py: oferta e
-        # flamuruar përjashtohet nga best/verdicts). Pa këtë, "iphone 17
-        # më i liri" kryesohej nga Celular 71.146 L (in_stock=None) në
-        # vend të çmimit real (74.900 L, Tigo). Zbuluar në rishikim para
-        # deploy-it të bot-it; commit-i 1e898a8 e premtonte por s'e
-        # zbatonte dot (asnjë referencë is_unverified_variant në kod).
-        if o.get("is_unverified_variant"):
-            continue
-        # Site rule (index.html comparableOffers, linja 711): "Pa kuti"
-        # nuk është kurrë "më i liri" — pa këtë, "iphone 17 pro max"
-        # kryesohej nga German Computers 97.900 L (NEW NO BOX E-SIM)
-        # në vend të 112.900 L (3V Fejzo, Fizik).
-        if is_no_box(o, gtitle):
-            continue
-        # US-carrier versions (2026-11-23, Item 1): AT&T / T-Mobile /
-        # Verizon / Straight Talk / USA / SHBA — never the lead when a
-        # plain EU offer exists (same rule as eSIM/unverified). This
-        # single point fixes cheapest_valid / cheapest_in_stock /
-        # _lead_offer / canonical_cheapest (all consume this function).
-        if is_usa(o, gtitle):
-            continue
-        out.append(o)
-    return out
+    """Ofertat që MUND të jenë lead/best — pasqyrë e build.py
+    comparable_offers + canonical_best (PREORDER ALIGNMENT 2026-12-16).
+
+    Përjashtohen: grupi preorder / i përdorur (asnjë best, si sajti
+    AUDIT 2026-12-07 A21/A22) dhe çdo ofertë e flamuruar — used,
+    vitrinë, suspicious (fusha e të dhënave OSE >3x/<1/3 mediana),
+    is_unverified_variant, is_usa, is_no_box, price_from ("çmim nga",
+    FINAL FIX PASS §6: iPhone 17 kryesohej nga 73.500 L "nga" në vend
+    të 74.900 L Tigo), storage_unconfirmed (QUALITY-10: S26 Ultra pa
+    hapësirë të konfirmuar s'fiton kurrë "Më i liri"). Ky është pika
+    e vetme që ushqen cheapest_valid / cheapest_in_stock /
+    _lead_offer / canonical_cheapest / week_drops.
+    Shënim: eSIM mbetet si më parë (lead vetëm kur s'ka ofertë plain) —
+    sajti e përjashton krejt që 2026-12-07; jashtë listës së kësaj
+    pike, raportohet si divergjencë e hapur."""
+    g = group or {}
+    if is_preorder_group(g) or is_used_group(g):
+        return []
+    med = group_median(g)
+    return [o for o in g.get("offers", [])
+            if o.get("price") and offer_flag(o, g, med) is None]
 
 
 def cheapest_valid(group):
@@ -764,9 +871,27 @@ def scanner_cheapest(group):
     """
     if not group or "best_in_stock" not in group:
         return None, None
+    # PREORDER ALIGNMENT 2026-12-16: best-i i skanerit besohet vetëm nëse
+    # s'është i flamuruar. Grupi preorder / i përdorur s'ka best (sajti
+    # shkruan None; të dhëna të vjetra mund të mbajnë best paraporosie —
+    # boti s'e kthen kurrë si lead). Oferta best që përputhet me një
+    # ofertë të flamuruar të grupit (dyqan+çmim) hidhet poshtë; thirrësi
+    # bie te llogaritja e pastër (comparable_offers).
+    if is_preorder_group(group) or is_used_group(group):
+        return None, None
+    med = group_median(group)
+    flagged_keys = {(o.get("store"), o.get("price"))
+                    for o in group.get("offers", [])
+                    if o.get("price") and offer_flag(o, group, med)}
 
     def _valid(o):
-        return o if isinstance(o, dict) and o.get("price") else None
+        if not (isinstance(o, dict) and o.get("price")):
+            return None
+        if offer_flag(o, group, med):
+            return None
+        if (o.get("store"), o.get("price")) in flagged_keys:
+            return None
+        return o
 
     best = _valid(group.get("best")) or _valid(group.get("best_in_stock"))
     bis = _valid(group.get("best_in_stock"))
@@ -801,11 +926,13 @@ def verdict_for(history, current=None, family_best=None):
       site checks flat first too): with a < 3% w30 range the 7-day
       change can only reach +8% when TODAY's price jumped.
     - BLI TANI only when current <= min(w30) AND current <= 0.95 *
-      median(w30); else PRIT.
-    - Family cap (site rule, 2026-11-23 item 2): BLI TANI -> PRIT when
-      current >= 1.10 * family_best (cheapest in-stock EU price of the
-      same model+storage family, from a different group); skipped when
-      family_best is None or equals current. Never SHMANG.
+      median(w30). At the 30-day low (current <= min(w30)) the verdict
+      is NEVER PRIT: BLI TANI when >=5% below the median, else FLAT.
+    - Family cap (site rule, 2026-11-23 item 2, revised item 4):
+      BLI TANI -> FLAT (never PRIT) when current >= 1.10 * family_best
+      (cheapest in-stock EU price of the same model+storage family,
+      from a different group); skipped when family_best is None or
+      equals current. Never SHMANG.
     `current` defaults to the last history price; pass the group's
     cheapest VALID price when it is known (spec §2.3).
     `family_best` = group["family_best_in_stock"] (build.py); None when
@@ -838,11 +965,17 @@ def verdict_for(history, current=None, family_best=None):
     med30 = statistics.median(last30)
     if current <= mn30 and current <= 0.95 * med30:
         verdict = "BLI TANI"
+    elif current <= mn30:
+        # VERDICT CONSISTENCY 2026-11-23 (item 4, mirror of
+        # buy_signal.py / index.html): at the 30-day low, never PRIT —
+        # BLI TANI only >=5% below the median, else FLAT. Family cap
+        # downgrades BLI TANI to FLAT, never PRIT.
+        verdict = "FLAT"
     else:
         verdict = "PRIT"
     if (verdict == "BLI TANI" and family_best is not None
             and family_best != current and current >= 1.10 * family_best):
-        return "PRIT"
+        return "FLAT"
     return verdict
 
 
@@ -924,6 +1057,15 @@ def merge_groups(groups):
             # so per-raw-group scanner fields (cheapest / verdict) no longer
             # describe it: the bot recomputes them purely for merged groups.
             m["_merged"] = True
+            # PREORDER ALIGNMENT 2026-12-16: flamuri preorder trashëgohet
+            # nga ÇDO përbërës (build.py: entry preorder nëse ndonjë
+            # constituent është preorder); condition "used" vetëm nëse
+            # TË GJITHË përbërësit janë të përdorur (ofertat e reja të
+            # një përbërësi tjetër mund të jenë lead legjitim).
+            if g.get("preorder"):
+                m["preorder"] = True
+            if g.get("condition") != "used":
+                m.pop("condition", None)
             m.setdefault("_merged_keys", []).append(g.get("key"))
             stores = []
             for o in m["offers"]:
@@ -1026,9 +1168,17 @@ def answer_ai(groups, query, aliases=None, fx=None, fx_date=None):
     device_query = any(c in DEVICE_CORES for c in core)
     apply_variant, q_sig = _variant_context(query, budget, core)
     want_in_stock = _wants_in_stock(query)
+    # PREORDER ALIGNMENT 2026-12-16: pyetja emëron vetë modelin preorder
+    # (pajisja është në hits, por pa lead) — aksesorët e atij modeli
+    # s'bëhen "më i liri" në vend të saj (S26 Ultra -> xham 690 L).
+    # Pa pick aksesor, përgjigja bie te dega e ndershme "paraporosi".
+    preorder_device = any(is_preorder_group(g) and not is_accessory(g, core)
+                          for g in hits)
     ranked = []
     for g in hits:
         if device_query and not _device_filter(g, core):
+            continue
+        if preorder_device and is_accessory(g, core):
             continue
         if not _variant_ok(g.get("title", ""), q_sig, apply_variant):
             continue
@@ -1055,6 +1205,8 @@ def answer_ai(groups, query, aliases=None, fx=None, fx_date=None):
         for g in hits:
             if device_query and not _device_filter(g, core):
                 continue
+            if preorder_device and is_accessory(g, core):
+                continue
             if not _variant_ok(g.get("title", ""), q_sig, apply_variant):
                 continue
             if not _smartphone_ok(g, core, query):
@@ -1073,8 +1225,30 @@ def answer_ai(groups, query, aliases=None, fx=None, fx_date=None):
         if allr:
             price, g, c = allr[0]
             fallback = {"group": g, "offer": c}
+    # PREORDER ALIGNMENT 2026-12-16: kur s'ka asnjë lead (p.sh. pyetja
+    # është vetë modeli preorder), kthehet oferta e flamuruar më e
+    # lirë VETËM për përgjigje të etiketuar ndershëm ("paraporosi…"),
+    # kurrë si pick/fallback "më i liri".
+    flagged = None
+    if not picks and not fallback:
+        fcands = []
+        for g in hits:
+            if device_query and not _device_filter(g, core):
+                continue
+            if not _variant_ok(g.get("title", ""), q_sig, apply_variant):
+                continue
+            if not _smartphone_ok(g, core, query):
+                continue
+            fo, flag = flagged_cheapest(g)
+            if fo:
+                fcands.append((-_relevance(g, core), fo["price"], g, fo, flag))
+        if fcands:
+            fcands.sort(key=lambda x: (x[0], x[1]))
+            _n, _p, g, fo, flag = fcands[0]
+            flagged = {"group": g, "offer": fo, "flag": flag}
     return {"lang": lang, "picks": picks,
             "no_match": not picks, "fallback": fallback,
+            "flagged": flagged,
             "budget": budget, "budget_eur": budget_eur,
             "fx": fx_used, "fx_date": fx_date if fx_used else None}
 

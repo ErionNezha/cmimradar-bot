@@ -83,6 +83,10 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 BOT_KEY = os.environ.get("BOT_KEY", "").strip()
 ADMIN_CHAT = os.environ.get("TG_ADMIN_CHAT", "").strip()
 SITE_URL = os.environ.get("SITE_URL", "https://cmimradar.netlify.app").rstrip("/")
+# DATA_BASE (2026-12-16): vetëm për botin test lokal — të dhënat lexohen
+# nga snapshot-i lokal, ndërsa linket në përgjigje mbeten SITE_URL live.
+# Në prodhim nuk vendoset kurrë; default = SITE_URL (sjellja e vjetër).
+DATA_BASE = os.environ.get("DATA_BASE", SITE_URL).rstrip("/")
 STATE_URL = SITE_URL + "/.netlify/functions/bot-state"
 
 DATA_TTL = 15 * 60        # rifreskim të dhënash nga website
@@ -263,13 +267,13 @@ def refresh_data(force=False):
     if not force and time.time() - DATA["ts"] < DATA_TTL and DATA["products"]:
         return True
     try:
-        prods = fetch_json(SITE_URL + "/data/products.json")
-        rep = fetch_json(SITE_URL + "/data/report.json")
+        prods = fetch_json(DATA_BASE + "/data/products.json")
+        rep = fetch_json(DATA_BASE + "/data/report.json")
         DATA["products"] = prods
         DATA["report"] = rep
         # historia: opsionale (nëse mungon, verdiktet dalin "Pa verdikt").
         try:
-            DATA["history"] = fetch_json(SITE_URL + "/data/history.json") or {}
+            DATA["history"] = fetch_json(DATA_BASE + "/data/history.json") or {}
         except Exception:
             DATA["history"] = {}
         # katalogu i bashkuar (si faqja): 19.497 -> 19.370 grupe.
@@ -438,6 +442,11 @@ def _verdict_for_group(g, cheapest_price):
     rregullin e ri, përgjigjet përkojnë prapë. Pa histori (ose < 2 pika)
     kthehet verdikti i skanerit me arsye gjenerike, si më parë.
     """
+    # PREORDER ALIGNMENT 2026-12-16: asnjë verdikt mbi grup preorder /
+    # të përdorur (buy_signal.py AUDIT 2026-12-07 A21/A22 — sajti e
+    # shkruan verdict=None; boti s'e rillogarit kurrë mbi çmim paraporosie).
+    if radar_logic.is_preorder_group(g) or radar_logic.is_used_group(g):
+        return None, None
     key = g.get("key", "")
     hgroups = (DATA.get("history") or {}).get("groups", {}) or {}
     entry = hgroups.get(key) if isinstance(hgroups, dict) else None
@@ -562,7 +571,28 @@ def format_product(g, key):
             lines.append('🛒 <a href="%s">Bli te %s ↗</a>' %
                          (htmlmod.escape(cheapest["url"]), store))
     else:
-        lines.append("⏳ Pa çmime ende në radar.")
+        # PREORDER ALIGNMENT 2026-12-16: asnjë ofertë nuk mund të jetë
+        # lead (preorder / vetëm të flamuruara). Çmimi i listuar
+        # shfaqet VETËM i etiketuar qartë — kurrë "Më i liri", pa
+        # verdikt, pa "Bli". Nëse s'ka as çmim të listuar, thuhet ndershëm.
+        fo, flag = radar_logic.flagged_cheapest(g)
+        if fo and fo.get("price"):
+            label = radar_logic.FLAG_LABELS_SQ.get(flag, flag or "")
+            if flag == "preorder":
+                lines.append("⏳ <b>Paraporosi</b> — produkti s'ka dalë ende, "
+                             "s'ka çmim në stok.")
+            else:
+                lines.append("⚠️ S'ka ofertë të krahasueshme për «më i liri» "
+                             "(%s)." % label)
+            lines.append("Çmimi i listuar: <b>%s L</b> te <b>%s</b> · %s" %
+                         (fmt_price(fo["price"]), fo.get("store_name", ""),
+                          label))
+            if fo.get("url"):
+                lines.append('🛒 <a href="%s">Shiko te %s ↗</a>' %
+                             (htmlmod.escape(fo["url"]),
+                              fo.get("store_name", "")))
+        else:
+            lines.append("⏳ Pa çmime ende në radar.")
     lines.append('🔗 <a href="%s">Shiko në faqe</a>' % product_link(key))
     return "\n".join(lines)
 
@@ -697,6 +727,39 @@ def handle_ai(chat_id, query):
                      offer.get("store_name", ""), stock, radar_logic.product_url(g)))
         tg_send(chat_id, text, preview=True)
         return
+    # PREORDER ALIGNMENT 2026-12-16: vetëm oferta të flamuruara (p.sh.
+    # modeli preorder vetë) — përgjigje e ndershme e etiketuar, kurrë
+    # "më i liri" mbi çmim paraporosie.
+    fl = res.get("flagged")
+    if fl:
+        g, offer, flag = fl["group"], fl["offer"], fl["flag"]
+        label = radar_logic.FLAG_LABELS_SQ.get(flag, flag or "")
+        if lang == "en":
+            text = ("No comparable in-stock price yet — <b>%s</b> is "
+                    "listed at <b>%s L</b> at <b>%s</b> (%s), so it is "
+                    "not a cheapest-price answer.\n"
+                    '🔗 <a href="%s">View</a>' %
+                    (trunc_word(g.get("title", ""), 90),
+                     fmt_price(offer["price"]), offer.get("store_name", ""),
+                     label, radar_logic.product_url(g)))
+        elif flag == "preorder":
+            text = ("⏳ <b>%s</b> është ende <b>paraporosi</b> — produkti "
+                    "s'ka dalë, ndaj s'ka çmim «më i liri» në stok.\n"
+                    "Çmimi i listuar për paraporosi: <b>%s L</b> te "
+                    "<b>%s</b>.\n"
+                    '🔗 <a href="%s">Shiko në faqe</a>' %
+                    (trunc_word(g.get("title", ""), 90),
+                     fmt_price(offer["price"]), offer.get("store_name", ""),
+                     radar_logic.product_url(g)))
+        else:
+            text = ("S'ka ofertë të krahasueshme për «më i liri» — "
+                    "<b>%s</b> listohet <b>%s L</b> te <b>%s</b> (%s).\n"
+                    '🔗 <a href="%s">Shiko në faqe</a>' %
+                    (trunc_word(g.get("title", ""), 90),
+                     fmt_price(offer["price"]), offer.get("store_name", ""),
+                     label, radar_logic.product_url(g)))
+        tg_send(chat_id, text, preview=True)
+        return
     if lang == "en":
         tg_send(chat_id,
                 "I couldn't find real products for that request.\n\n"
@@ -722,6 +785,12 @@ def cmd_oferta(chat_id):
         return
     rep = DATA["report"] or {}
     dod = rep.get("deal_of_day") or {}
+    # PREORDER ALIGNMENT 2026-12-16 (mbrojtje): deal-i s'është kurrë
+    # grup preorder / i përdorur, edhe nëse report-i do ta mbante.
+    _dg = DATA.get("bykey", {}).get(dod.get("key", ""))
+    if _dg and (radar_logic.is_preorder_group(_dg)
+                or radar_logic.is_used_group(_dg)):
+        dod = {}
     if not dod:
         tg_send(chat_id, "🔥 S'ka ofertë të ditës sot. Kthehu nesër!")
         return
@@ -789,6 +858,14 @@ def cmd_top(chat_id):
         return
     rep = DATA["report"] or {}
     drops = rep.get("drops") or []
+    # PREORDER ALIGNMENT 2026-12-16 (mbrojtje): uljet e grupeve
+    # preorder / të përdorura s'shqipen kurrë si deal (build.py i
+    # përjashton nga report-i; këtu është rrjeta e dytë).
+    _bykey = DATA.get("bykey", {})
+    drops = [d for d in drops
+             if not (lambda _g: _g and (radar_logic.is_preorder_group(_g)
+                                        or radar_logic.is_used_group(_g)))(
+                 _bykey.get(d.get("key", "")))]
     if not drops:
         tg_send(chat_id, "📊 S'ka ulje sot. Kthehu nesër!")
         return

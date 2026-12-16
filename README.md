@@ -21,6 +21,14 @@ State-i mbahet në Netlify Blobs via function-i `bot-state`.
   `in_stock: false` nuk është kurrë më i liri. "Më i liri" mund të ketë
   `in_stock: null` → etiketa **"stoku i pakonfirmuar"**; veçmas shfaqet
   **"Më i liri në stok"** kur ndryshon.
+- **Oferta e flamuruar kurrë lead (2026-12-16, preorder alignment):**
+  preorder (grupi `preorder: true` / titulli i modelit), used, vitrinë,
+  suspicious, `is_unverified_variant`, `is_usa`, `is_no_box`,
+  `price_from`, `storage_unconfirmed` — njësoj si sajti
+  (`build.py comparable_offers` + `canonical_best`). Grupi preorder /
+  i përdorur s'ka best/verdict; çmimi i listuar shfaqet vetëm i
+  etiketuar ("⏳ Paraporosi — produkti s'ka dalë ende"), kurrë
+  "Më i liri". Testi: `python3 bot-test-preorder.py`.
 - **Verdikti** vjen vetëm nga historia (`BLI TANI` / `PRIT` / `SHMANG`);
   pa histori (ose < 2 pika) → **"Pa verdikt · pa histori"**.
 - **"Ishte … (−…%)"** merret VETËM nga `report.json` drops (`prev`/`pct`)

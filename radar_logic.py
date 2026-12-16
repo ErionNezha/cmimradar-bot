@@ -940,8 +940,11 @@ def verdict_for(history, current=None, family_best=None):
     """
     if not history or len(history) < 2:
         return None
-    prices = [p for _d, p in history if p]
-    if not prices:
+    # prano [[datë, çmim], ...] ose tuple/list çmimesh të kompaktuara
+    # (refresh_data i botit mban vetëm çmimet e 31 pikave të fundit).
+    prices = [p[1] if isinstance(p, (list, tuple)) else p for p in history]
+    prices = [p for p in prices if p]
+    if len(prices) < 2:
         return None
     # Dritarja w30 = 30 pikat e fundit (max 30); histori më të shkurtra
     # përdorin të gjitha pikat e disponueshme. TË GJITHA kontrollet e
@@ -955,10 +958,10 @@ def verdict_for(history, current=None, family_best=None):
     if mn30 and (mx30 - mn30) / mn30 < 0.03:
         return "FLAT"
     if current is None:
-        current = history[-1][1]
+        current = prices[-1]
     if not current:
         return None
-    week_ago = history[-8][1] if len(history) > 7 else history[0][1]
+    week_ago = prices[-8] if len(prices) > 7 else prices[0]
     chg7 = ((current - week_ago) / week_ago) if week_ago else 0
     if chg7 >= 0.08:
         return "SHMANG"

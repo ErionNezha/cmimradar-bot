@@ -263,32 +263,164 @@ def fetch_json(url):
         return json.load(r)
 
 
+def fetch_text(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "cmimradar-bot/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read().decode("utf-8")
+
+
+_DECODER = json.JSONDecoder()
+
+
+def _stream_array(text, marker):
+    """Yield elementet e një array JSON një nga një (raw_decode), pa e
+    krijuar kurrë gjithë strukturën në memorie. marker p.sh. '"groups":'.
+    Kthen None nëse markeri s'gjendet (thirrësi bie te json.loads)."""
+    i = text.find(marker)
+    if i < 0:
+        return None
+    i = text.find("[", i)
+    if i < 0:
+        return None
+    i += 1
+    n = len(text)
+
+    def gen():
+        nonlocal i
+        while True:
+            while i < n and text[i] in " \t\r\n,":
+                i += 1
+            if i >= n or text[i] == "]":
+                return
+            obj, i = _DECODER.raw_decode(text, i)
+            yield obj
+
+    return gen()
+
+
+def _stream_object(text, marker):
+    """Yield (key, value) e një objekti JSON një nga një."""
+    i = text.find(marker)
+    if i < 0:
+        return None
+    i = text.find("{", i)
+    if i < 0:
+        return None
+    i += 1
+    n = len(text)
+
+    def gen():
+        nonlocal i
+        while True:
+            while i < n and text[i] in " \t\r\n,":
+                i += 1
+            if i >= n or text[i] == "}":
+                return
+            key, i = _DECODER.raw_decode(text, i)
+            while i < n and text[i] in " \t\r\n:":
+                i += 1
+            val, i = _DECODER.raw_decode(text, i)
+            yield key, val
+
+    return gen()
+
+
+def _field_value(text, marker):
+    i = text.find(marker)
+    if i < 0:
+        return None
+    i += len(marker)
+    while i < len(text) and text[i] in " \t\r\n:":
+        i += 1
+    val, _ = _DECODER.raw_decode(text, i)
+    return val
+
+
+def _malloc_trim():
+    """Kthe arenat e lira te OS (Render free = 512Mi; katalogu u rrit)."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def refresh_data(force=False):
     if not force and time.time() - DATA["ts"] < DATA_TTL and DATA["products"]:
         return True
     try:
-        prods = fetch_json(DATA_BASE + "/data/products.json")
+        # MEMORIA (2026-12-16, OOM 512Mi në deploy): json.load i plotë i
+        # products.json (32MB) + history.json (35MB) = ~470-610MB peak,
+        # mbi limitin e Render free, megjithëse të dhënat e mbajtura janë
+        # vetëm ~124MB. Dieta, pa ndryshuar sjelljen:
+        # 1) parsim rrjedhës grup pas grupi (raw_decode) — struktura e
+        #    plotë raw nuk krijohet kurrë; fallback te json.load nëse
+        #    formati ndryshon.
+        # 2) DATA["products"] mban vetëm datën (përdorej vetëm si flag).
+        # 3) swap-i i katalogut bëhet PARA ngarkimit të historisë, që
+        #    refresh-i të mos mbajë dy katalogë njëkohësisht.
+        # 4) historia kompaktohet në çmimet e 31 pikave të fundit
+        #    (verdikti përdor w30 + çmimin e 7 ditëve më parë; datat dhe
+        #    fushat name/stores nuk përdoren kurrë nga boti).
+        text = fetch_text(DATA_BASE + "/data/products.json")
         rep = fetch_json(DATA_BASE + "/data/report.json")
-        DATA["products"] = prods
-        DATA["report"] = rep
-        # historia: opsionale (nëse mungon, verdiktet dalin "Pa verdikt").
-        try:
-            DATA["history"] = fetch_json(DATA_BASE + "/data/history.json") or {}
-        except Exception:
-            DATA["history"] = {}
-        # katalogu i bashkuar (si faqja): 19.497 -> 19.370 grupe.
-        merged, _n = radar_logic.merge_groups(prods.get("groups", []))
-        DATA["merged"] = merged
-        DATA["aliases"] = prods.get("aliases") or {}
+        # shkarkimi u bë: lësho katalogun e vjetër PARA parsimit, që
+        # refresh-i të mos mbajë dy katalogë (peak-u rritej çdo refresh).
+        # Nëse shkarkimi dështon, katalogu i vjetër mbetet i paprekur.
+        DATA["merged"] = []
+        DATA["bykey"] = {}
+        DATA["products"] = None
+        _malloc_trim()
+        groups_iter = _stream_array(text, '"groups":')
+        if groups_iter is not None:
+            raw_groups = list(groups_iter)
+            aliases = _field_value(text, '"aliases":') or {}
+            prod_date = _field_value(text, '"date":')
+            del text
+        else:
+            prods = json.loads(text)
+            del text
+            raw_groups = prods.get("groups", [])
+            aliases = prods.get("aliases") or {}
+            prod_date = prods.get("date")
+            del prods
+        # katalogu i bashkuar (si faqja).
+        merged, _n = radar_logic.merge_groups(raw_groups)
+        del raw_groups
         bykey = {g["key"]: g for g in merged}
         # aliaset: çelësat e vjetër → grupi aktual (alarmet e vjetra s'humbasin)
-        for old, new in DATA["aliases"].items():
+        for old, new in aliases.items():
             if old not in bykey and new in bykey:
                 bykey[old] = bykey[new]
+        DATA["products"] = {"date": prod_date}
+        DATA["report"] = rep
+        DATA["merged"] = merged
+        DATA["aliases"] = aliases
         DATA["bykey"] = bykey
         # uljet e ditës sipas çelësit — për rreshtin "Ishte … (−…%)".
         DATA["drops_by_key"] = {d.get("key"): d for d in (rep.get("drops") or [])
                                 if d.get("key")}
+        _malloc_trim()
+        # historia: opsionale (nëse mungon, verdiktet dalin "Pa verdikt").
+        try:
+            htext = fetch_text(DATA_BASE + "/data/history.json")
+            hist_iter = _stream_object(htext, '"groups":')
+            if hist_iter is not None:
+                DATA["history"] = {"groups": {
+                    k: {"history": tuple(p for _d, p in
+                                         (v.get("history") or [])[-31:] if p)}
+                    for k, v in hist_iter}}
+            else:
+                raw_hist = json.loads(htext) or {}
+                DATA["history"] = {"groups": {
+                    k: {"history": tuple(p for _d, p in
+                                         (v.get("history") or [])[-31:] if p)}
+                    for k, v in (raw_hist.get("groups") or {}).items()}}
+                del raw_hist
+            del htext
+            _malloc_trim()
+        except Exception:
+            pass  # mbaj historinë e vjetër; verdiktet s'vdesin për një fetch
         DATA["ts"] = time.time()
         print("Të dhënat u rifreskuan (%d grupe të bashkuara)." % len(DATA["bykey"]),
               flush=True)
@@ -450,13 +582,16 @@ def _verdict_for_group(g, cheapest_price):
     key = g.get("key", "")
     hgroups = (DATA.get("history") or {}).get("groups", {}) or {}
     entry = hgroups.get(key) if isinstance(hgroups, dict) else None
+    # historia e kompaktuar në refresh_data: tuple çmimesh (31 të fundit);
+    # prano edhe formën e vjetër [[datë, çmim], ...] për siguri.
     hist = (entry or {}).get("history") or []
-    if hist and len(hist) >= 2 and cheapest_price:
-        prices = [p for _d, p in hist if p]
-        last30 = prices[-30:] if prices else []
+    prices = [p[1] if isinstance(p, (list, tuple)) else p for p in hist]
+    prices = [p for p in prices if p]
+    if len(prices) >= 2 and cheapest_price:
+        last30 = prices[-30:]
         min30 = min(last30) if last30 else None
         med30 = statistics.median(last30) if last30 else None
-        week_ago = hist[-8][1] if len(hist) > 7 else hist[0][1]
+        week_ago = prices[-8] if len(prices) > 7 else prices[0]
         chg7 = ((cheapest_price - week_ago) / week_ago * 100) if week_ago else 0
         label = radar_logic.verdict_for(
             hist, current=cheapest_price,
